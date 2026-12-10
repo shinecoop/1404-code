@@ -1,35 +1,35 @@
+
 /*
-  ESP32-CAM (AI Thinker) + HC-SR501 PIR sensor + microSD
+  ESP32-CAM (AI Thinker) + HC-SR501 PIR sensor
   Raw grayscale version: sends plain pixel values (0-255) over serial.
 
   LED on GPIO33 shows the sensor state:
     - Sensor warming up (not ready): slow blink, 1 s ON / 1 s OFF
     - Motion detected:               fast blink, 5 Hz (100 ms ON / 100 ms OFF)
     - No motion:                     LED OFF
-    - Camera or SD card failed:      LED solid ON (check Serial Monitor)
+    - Camera failed:                 LED solid ON (check Serial Monitor)
 
-  Each time motion starts, a grayscale photo is:
-    1. saved to the microSD card as /photo_<n>.pgm (the previous one is deleted)
-    2. sent over serial at 115200 baud as raw pixel bytes, framed as:
+  Each time motion starts, a grayscale photo is sent directly from camera
+  memory over serial at 115200 baud as raw pixel bytes, framed as:
          IMG_START <filename> <width> <height>\n
          <width*height bytes, one per pixel, row by row from the top-left>
          \nIMG_END\n
        Each byte is one pixel: 0 = black, 255 = white.
-    3. analyzed on the PC (MATLAB -> Claude bus-photo-analyzer skill); the result
-       comes back on the same serial line as one text line:
+  The photo is analyzed on the PC (MATLAB -> Claude bus-photo-analyzer skill),
+  and the result comes back on the same serial line as one text line:
          <1,2>\n   0 none, 1 person, 2 wheelchair, 3 bike, 5 unclear, E error
        Code 5 makes the camera take a new photo (up to MAX_RETAKES times).
 
   Wiring:
     HC-SR501 VCC -> ESP32-CAM 5V
     HC-SR501 GND -> ESP32-CAM GND
-    HC-SR501 OUT -> ESP32-CAM GPIO13
+    HC-SR501 OUT -> ESP32-CAM GPIO12
+    Person output     -> ESP32-CAM GPIO2  (solid while person seen)
+    Wheelchair/bike   -> ESP32-CAM GPIO14 (dots = wheelchair, dashes = bike,
+                                           solid = both)
 */
 
 #include "esp_camera.h"
-#include "FS.h"
-#include "SD_MMC.h"
-#include <Preferences.h>
 
 // ---------- Settings ----------
 // Raw grayscale is 1 byte per pixel. At 115200 baud (~11.5 KB/s):
@@ -67,14 +67,17 @@ const unsigned long SLOW_HALF_PERIOD = 1000;  // 1 s on, 1 s off
 const unsigned long FAST_HALF_PERIOD = 100;   // 5 Hz
 
 // ---------- Analysis result outputs ----------
-// Pins set HIGH while the matching code is in the latest result, for
-// RESULT_HOLD_MS. -1 = not used. On the AI Thinker ESP32-CAM most pins are
-// taken by the camera and SD card; GPIO13 and GPIO4 (flash LED) are the free
-// ones. Pick pins that don't clash with your PIR wiring.
-const int PERSON_OUT_PIN     = 2;
-const int WHEELCHAIR_OUT_PIN = -1;
-const int BIKE_OUT_PIN       = -1;
-const unsigned long RESULT_HOLD_MS = 10000;
+// Each signal stays on until a result arrives without its code. GPIO2 and GPIO14 are available
+// because this sketch does not initialize or use the microSD card.
+//   PERSON_OUT_PIN (IO2):    person           -> solid ON
+//   MOBILITY_OUT_PIN (IO14): wheelchair       -> short flashes (dots)
+//                            bike             -> long flashes  (dashes)
+//                            wheelchair+bike  -> solid ON
+const int PERSON_OUT_PIN   = 2;
+const int MOBILITY_OUT_PIN = 14;
+const unsigned long DOT_ON_MS  = 150;  // wheelchair flash length
+const unsigned long DASH_ON_MS = 600;  // bike flash length
+const unsigned long FLASH_OFF_MS = 200; // gap between flashes
 const uint8_t MAX_RETAKES = 2;   // retakes allowed per motion event on code 5
 
 // Latest result (read these anywhere in your own code)
@@ -83,8 +86,7 @@ bool wheelchairSeen = false;
 bool bikeSeen = false;
 bool nothingSeen = false;
 bool resultError = false;
-unsigned long resultTime = 0;
-bool resultActive = false;
+unsigned long flashStart = 0;  // when the IO14 flash pattern started
 uint8_t retakes = 0;
 
 // ---------- State ----------
@@ -95,8 +97,7 @@ bool ledIsOn = false;
 unsigned long lastToggle = 0;
 unsigned long startTime = 0;
 
-Preferences prefs;
-uint32_t lastPhotoNum = 0;  // 0 = no photo saved yet
+uint32_t photoNum = 0;  // resets when the board restarts
 
 // ---------- LED helpers ----------
 void setLed(bool on) {
@@ -165,47 +166,22 @@ bool initCamera() {
   return true;
 }
 
-// ---------- SD card ----------
-bool initSD() {
-  // "true" = 1-bit mode, keeps GPIO4, 12 and 13 free
-  if (!SD_MMC.begin("/sdcard", true)) {
-    Serial.println("SD card mount failed");
-    return false;
-  }
-  if (SD_MMC.cardType() == CARD_NONE) {
-    Serial.println("No SD card inserted");
-    return false;
-  }
-  return true;
-}
-
-String photoPath(uint32_t num) {
-  return "/photo_" + String(num) + ".pgm";
-}
-
-// Save as PGM: a tiny text header followed by the raw pixel bytes.
-// Most image viewers (and MATLAB's imread) can open .pgm files.
-bool savePGM(const String &path, camera_fb_t *fb) {
-  File file = SD_MMC.open(path, FILE_WRITE);
-  if (!file) {
-    Serial.println("Failed to open file for writing");
-    return false;
-  }
-  file.printf("P5\n%u %u\n255\n", fb->width, fb->height);
-  size_t written = file.write(fb->buf, fb->len);
-  file.close();
-  return written == fb->len;
-}
 
 // ---------- Serial transfer ----------
 void sendRawOverSerial(camera_fb_t *fb, const String &name) {
   Serial.printf("\nIMG_START %s %u %u\n", name.c_str(), fb->width, fb->height);
-  Serial.write(fb->buf, fb->len);
+  // Send in chunks so the IO14 flash pattern keeps running during the transfer
+  const size_t CHUNK = 128;
+  for (size_t i = 0; i < fb->len; i += CHUNK) {
+    size_t n = (fb->len - i < CHUNK) ? fb->len - i : CHUNK;
+    Serial.write(fb->buf + i, n);
+    updateMobilityOut();
+  }
   Serial.print("\nIMG_END\n");
   Serial.flush();
 }
 
-// Capture a photo, save it, send it to the PC, then delete the previous one
+// Capture a photo and send it directly to the PC without using an SD card.
 void takePhoto() {
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) {
@@ -213,33 +189,10 @@ void takePhoto() {
     return;
   }
 
-  uint32_t newNum = lastPhotoNum + 1;
-  String newPath = photoPath(newNum);
-
-  bool saved = savePGM(newPath, fb);
-  if (saved) {
-    Serial.printf("Saved %s (%u x %u)\n", newPath.c_str(), fb->width, fb->height);
-  } else {
-    Serial.println("SD write failed, keeping previous photo");
-    SD_MMC.remove(newPath);
-  }
-
-  sendRawOverSerial(fb, newPath.substring(1)); // drop leading "/"
+  photoNum++;
+  String name = "photo_" + String(photoNum) + ".pgm";
+  sendRawOverSerial(fb, name);
   esp_camera_fb_return(fb);
-
-  if (!saved) return;
-
-  // Only delete the old photo after the new one is safely saved
-  if (lastPhotoNum > 0) {
-    String oldPath = photoPath(lastPhotoNum);
-    if (SD_MMC.exists(oldPath)) {
-      SD_MMC.remove(oldPath);
-      Serial.printf("Deleted %s\n", oldPath.c_str());
-    }
-  }
-
-  lastPhotoNum = newNum;
-  prefs.putUInt("lastPhoto", lastPhotoNum); // survives reboots
 }
 
 // ---------- Results from the PC ----------
@@ -250,29 +203,48 @@ void setOut(int pin, bool on) {
 void clearResult() {
   personSeen = wheelchairSeen = bikeSeen = nothingSeen = resultError = false;
   setOut(PERSON_OUT_PIN, false);
-  setOut(WHEELCHAIR_OUT_PIN, false);
-  setOut(BIKE_OUT_PIN, false);
-  resultActive = false;
+  setOut(MOBILITY_OUT_PIN, false);
 }
 
+// Drive IO14: dots for wheelchair, dashes for bike, solid for both.
+// Called from loop() and during photo transfers so the pattern never pauses.
+void updateMobilityOut() {
+  if (!wheelchairSeen && !bikeSeen) {
+    setOut(MOBILITY_OUT_PIN, false);
+    return;
+  }
+  if (wheelchairSeen && bikeSeen) {
+    setOut(MOBILITY_OUT_PIN, true);
+    return;
+  }
+  unsigned long onMs = wheelchairSeen ? DOT_ON_MS : DASH_ON_MS;
+  unsigned long phase = (millis() - flashStart) % (onMs + FLASH_OFF_MS);
+  setOut(MOBILITY_OUT_PIN, phase < onMs);
+}
+
+// Each signal stays on while its code keeps arriving, and turns off as soon
+// as a result arrives without it (so <0> turns everything off).
+// 5 (unclear) turns everything off, then retakes. E (error) changes nothing.
 void handleResult(const char *msg) {
   Serial.printf("Result received: <%s>\n", msg);
 
+  bool gotNone = false, gotPerson = false, gotWheelchair = false, gotBike = false;
   bool retake = false;
-  clearResult();
+  resultError = false;
   for (const char *p = msg; *p; p++) {
     switch (*p) {
-      case '0': nothingSeen = true;    break;
-      case '1': personSeen = true;     break;
-      case '2': wheelchairSeen = true; break;
-      case '3': bikeSeen = true;       break;
-      case '5': retake = true;         break;
-      case 'E': resultError = true;    break;
+      case '0': gotNone = true;       break;
+      case '1': gotPerson = true;     break;
+      case '2': gotWheelchair = true; break;
+      case '3': gotBike = true;       break;
+      case '5': retake = true;        break;
+      case 'E': resultError = true;   break;
       default: break;  // commas, spaces
     }
   }
 
   if (retake) {
+    clearResult();  // reset everything on an unclear photo
     if (retakes < MAX_RETAKES) {
       retakes++;
       Serial.printf("Photo unclear, retaking (%u/%u)\n", retakes, MAX_RETAKES);
@@ -284,18 +256,30 @@ void handleResult(const char *msg) {
     return;
   }
 
+  if (resultError) {
+    Serial.println("Analysis error, outputs unchanged");
+    return;
+  }
+
+  bool oldWheelchair = wheelchairSeen, oldBike = bikeSeen;
+  nothingSeen    = gotNone;
+  personSeen     = gotPerson;
+  wheelchairSeen = gotWheelchair;
+  bikeSeen       = gotBike;
+
+  // Restart the flash pattern only when it changes, so it doesn't stutter
+  if (wheelchairSeen != oldWheelchair || bikeSeen != oldBike) {
+    flashStart = millis();
+  }
   setOut(PERSON_OUT_PIN, personSeen);
-  setOut(WHEELCHAIR_OUT_PIN, wheelchairSeen);
-  setOut(BIKE_OUT_PIN, bikeSeen);
-  resultActive = true;
-  resultTime = millis();
+  updateMobilityOut();
 
   // ---- Add your own actions here ----
   // e.g. if (wheelchairSeen) deployRamp();
   //      if (bikeSeen) openBikeRack();
 
-  Serial.printf("person=%d wheelchair=%d bike=%d none=%d error=%d\n",
-                personSeen, wheelchairSeen, bikeSeen, nothingSeen, resultError);
+  Serial.printf("person=%d wheelchair=%d bike=%d none=%d\n",
+                personSeen, wheelchairSeen, bikeSeen, nothingSeen);
 }
 
 // Collect "<...>" messages from the PC without blocking
@@ -328,16 +312,10 @@ void setup() {
   pinMode(PIR_PIN, INPUT_PULLDOWN);
   setLed(false);
   if (PERSON_OUT_PIN >= 0)     pinMode(PERSON_OUT_PIN, OUTPUT);
-  if (WHEELCHAIR_OUT_PIN >= 0) pinMode(WHEELCHAIR_OUT_PIN, OUTPUT);
-  if (BIKE_OUT_PIN >= 0)       pinMode(BIKE_OUT_PIN, OUTPUT);
+  if (MOBILITY_OUT_PIN >= 0)   pinMode(MOBILITY_OUT_PIN, OUTPUT);
   clearResult();
 
   if (!initCamera()) haltWithError("Stopping: camera error");
-  if (!initSD())     haltWithError("Stopping: SD card error");
-
-  prefs.begin("pircam", false);
-  lastPhotoNum = prefs.getUInt("lastPhoto", 0);
-  Serial.printf("Last saved photo number: %u\n", lastPhotoNum);
 
   startTime = millis();
   lastToggle = startTime;
@@ -350,9 +328,7 @@ void loop() {
   readResults();
 
   unsigned long now = millis();
-  if (resultActive && now - resultTime >= RESULT_HOLD_MS) {
-    clearResult();
-  }
+  updateMobilityOut();
 
   State newState;
   if (now - startTime < WARMUP_MS) {
